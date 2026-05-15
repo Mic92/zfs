@@ -103,6 +103,46 @@ zpl_clone_file_range_impl(struct file *src_file, loff_t src_off,
 	return (ret);
 }
 
+#ifdef HAVE_VFS_REMAP_FILE_RANGE
+/*
+ * FIDEDUPERANGE: clone src over dst only if the ranges are byte-identical.
+ * generic_remap_file_range_prep() does the compare via the page cache;
+ * both inodes stay locked across compare and clone to exclude writers.
+ */
+static loff_t
+zpl_dedupe_file_range_impl(struct file *src_file, loff_t src_off,
+    struct file *dst_file, loff_t dst_off, loff_t len, unsigned int flags)
+{
+	struct inode *src_i = file_inode(src_file);
+	struct inode *dst_i = file_inode(dst_file);
+	loff_t ret;
+
+	if (!zpl_clone_supported(dst_i))
+		return (-EOPNOTSUPP);
+
+	/*
+	 * vfs_dedupe_file_range_one() ensures src and dst share a
+	 * superblock (same dataset) but does not lock the inodes.
+	 * lock_two_nondirectories() orders by address so concurrent
+	 * A<->B dedup ops cannot ABBA-deadlock.
+	 */
+	lock_two_nondirectories(src_i, dst_i);
+
+	ret = generic_remap_file_range_prep(src_file, src_off, dst_file,
+	    dst_off, &len, flags);
+	if (ret < 0 || len == 0)
+		goto out;
+
+	ret = zpl_clone_file_range_locked(src_i, src_off, dst_i, dst_off,
+	    len);
+
+out:
+	unlock_two_nondirectories(src_i, dst_i);
+
+	return (ret);
+}
+#endif /* HAVE_VFS_REMAP_FILE_RANGE */
+
 /*
  * Entry point for copy_file_range(). Copy len bytes from src_off in src_file
  * to dst_off in dst_file. We are permitted to do this however we like, so we
@@ -178,9 +218,9 @@ zpl_remap_file_range(struct file *src_file, loff_t src_off,
 	if (flags & ~(REMAP_FILE_DEDUP | REMAP_FILE_CAN_SHORTEN))
 		return (-EINVAL);
 
-	/* No support for dedup yet */
 	if (flags & REMAP_FILE_DEDUP)
-		return (-EOPNOTSUPP);
+		return (zpl_dedupe_file_range_impl(src_file, src_off,
+		    dst_file, dst_off, len, flags));
 
 	/* Zero length means to clone everything to the end of the file */
 	if (len == 0)
