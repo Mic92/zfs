@@ -36,34 +36,22 @@
 #include <sys/zfeature.h>
 
 /*
- * Clone part of a file via block cloning.
+ * Clone part of a file via block cloning. Both inodes must already be
+ * locked by the caller.
  *
  * Note that we are not required to update file offsets; the kernel will take
  * care of that depending on how it was called.
  */
 static ssize_t
-zpl_clone_file_range_impl(struct file *src_file, loff_t src_off,
-    struct file *dst_file, loff_t dst_off, size_t len)
+zpl_clone_file_range_locked(struct inode *src_i, loff_t src_off,
+    struct inode *dst_i, loff_t dst_off, size_t len)
 {
-	struct inode *src_i = file_inode(src_file);
-	struct inode *dst_i = file_inode(dst_file);
 	uint64_t src_off_o = (uint64_t)src_off;
 	uint64_t dst_off_o = (uint64_t)dst_off;
 	uint64_t len_o = (uint64_t)len;
 	cred_t *cr = CRED();
 	fstrans_cookie_t cookie;
 	int err;
-
-	if (!zfs_bclone_enabled)
-		return (-EOPNOTSUPP);
-
-	if (!spa_feature_is_enabled(
-	    dmu_objset_spa(ITOZSB(dst_i)->z_os), SPA_FEATURE_BLOCK_CLONING))
-		return (-EOPNOTSUPP);
-
-	if (src_i != dst_i)
-		spl_inode_lock_shared(src_i);
-	spl_inode_lock(dst_i);
 
 	crhold(cr);
 	cookie = spl_fstrans_mark();
@@ -74,14 +62,45 @@ zpl_clone_file_range_impl(struct file *src_file, loff_t src_off,
 	spl_fstrans_unmark(cookie);
 	crfree(cr);
 
-	spl_inode_unlock(dst_i);
-	if (src_i != dst_i)
-		spl_inode_unlock_shared(src_i);
-
 	if (err < 0)
 		return (err);
 
 	return ((ssize_t)len_o);
+}
+
+static boolean_t
+zpl_clone_supported(struct inode *dst_i)
+{
+	if (!zfs_bclone_enabled)
+		return (B_FALSE);
+	if (!spa_feature_is_enabled(
+	    dmu_objset_spa(ITOZSB(dst_i)->z_os), SPA_FEATURE_BLOCK_CLONING))
+		return (B_FALSE);
+	return (B_TRUE);
+}
+
+static ssize_t
+zpl_clone_file_range_impl(struct file *src_file, loff_t src_off,
+    struct file *dst_file, loff_t dst_off, size_t len)
+{
+	struct inode *src_i = file_inode(src_file);
+	struct inode *dst_i = file_inode(dst_file);
+	ssize_t ret;
+
+	if (!zpl_clone_supported(dst_i))
+		return (-EOPNOTSUPP);
+
+	if (src_i != dst_i)
+		spl_inode_lock_shared(src_i);
+	spl_inode_lock(dst_i);
+
+	ret = zpl_clone_file_range_locked(src_i, src_off, dst_i, dst_off, len);
+
+	spl_inode_unlock(dst_i);
+	if (src_i != dst_i)
+		spl_inode_unlock_shared(src_i);
+
+	return (ret);
 }
 
 /*
